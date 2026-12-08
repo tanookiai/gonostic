@@ -138,16 +138,28 @@ type AsyncTool interface {
 	IsAsync() bool
 }
 
+// MessageEvent Kind, Status and Role values.
+const (
+	EventMessage     = "message"
+	EventToolStarted = "tool_started"
+	EventToolResult  = "tool_result"
+
+	StatusOK     = "ok"
+	StatusFailed = "failed"
+
+	RoleAssistant = "assistant"
+)
+
 // MessageEvent is one message produced by the agent loop.
 type MessageEvent struct {
-	Kind     string        // "message", "tool_started", "tool_result"
-	Role     string        // "assistant" for Kind "message"; "" otherwise
-	Status   string        // "ok" or "failed"
+	Kind     string        // EventMessage, EventToolStarted or EventToolResult
+	Role     string        // RoleAssistant for Kind EventMessage; "" otherwise
+	Status   string        // StatusOK or StatusFailed
 	Text     string        // exact text the loop put in the history for this message
-	ToolCall *ToolCall     // set for "tool_started" and "tool_result"; nil otherwise
-	Usage    *TokenUsage   // set for Kind "message" with Status "ok"
-	Latency  time.Duration // model latency for Kind "message"; tool duration for "tool_result"
-	Err      error         // provider error for a failed "message"; tool error for "tool_result"
+	ToolCall *ToolCall     // set for EventToolStarted and EventToolResult; nil otherwise
+	Usage    *TokenUsage   // set for Kind EventMessage with Status StatusOK
+	Latency  time.Duration // model latency for Kind EventMessage; tool duration for EventToolResult
+	Err      error         // provider error for a failed EventMessage; tool error for EventToolResult
 }
 
 // CompletionRequest encapsulates all parameters for LLM completion.

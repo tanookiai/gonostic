@@ -7,6 +7,9 @@ import (
 	"time"
 )
 
+// hookErrPrefix prefixes the error Execute returns when OnMessage fails.
+const hookErrPrefix = "on message"
+
 // LLMAgent is a reasoning agent powered by an LLM. It iteratively calls the
 // model, executes tool calls, and can delegate to sub-agents.
 type LLMAgent struct {
@@ -98,11 +101,9 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 		return result, err
 	}
 
-	// onMessageFailed finalizes the given step after an OnMessage hook error:
-	// it records the step, sets result.Error, and wraps the hook error once
-	// with %w so callers can match it with errors.Is.
+	// One place to record a step and stop the run when a hook rejects it.
 	onMessageFailed := func(step *ExecutionStep, stepStart time.Time, hookErr error) (*Result, error) {
-		wrapped := fmt.Errorf("on message: %w", hookErr)
+		wrapped := fmt.Errorf("%s: %w", hookErrPrefix, hookErr)
 		step.Error = wrapped.Error()
 		step.Duration = time.Since(stepStart)
 		result.Steps = append(result.Steps, *step)
@@ -113,9 +114,7 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 	// Build initial prompt with state injection
 	systemPrompt := a.injectState(task.State)
 
-	// reqPrompt and reqFiles are what every CompletionRequest of this run uses.
-	// When task.Messages is set, the request carries the last user message's
-	// content instead of Input, and no Files (R2.3).
+	// With Messages, every request uses the last user message as Prompt and no Files.
 	reqPrompt := task.Input
 	reqFiles := task.Files
 
@@ -202,7 +201,7 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 		step.LLMLatency = time.Since(llmStart)
 		if err != nil {
 			if a.onMessage != nil {
-				_ = a.onMessage(ctx, MessageEvent{Kind: "message", Role: "assistant", Status: "failed", Err: err, Latency: step.LLMLatency})
+				_ = a.onMessage(ctx, MessageEvent{Kind: EventMessage, Role: RoleAssistant, Status: StatusFailed, Err: err, Latency: step.LLMLatency})
 			}
 			step.Error = err.Error()
 			step.Duration = time.Since(stepStart)
@@ -223,9 +222,9 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 			msgText = formatToolCalls(resp.ToolCalls)
 		}
 		if hookErr := a.emit(ctx, MessageEvent{
-			Kind:    "message",
-			Role:    "assistant",
-			Status:  "ok",
+			Kind:    EventMessage,
+			Role:    RoleAssistant,
+			Status:  StatusOK,
 			Text:    msgText,
 			Usage:   resp.Usage,
 			Latency: step.LLMLatency,
@@ -247,8 +246,8 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 				if tool == nil {
 					tc.Error = fmt.Errorf("tool not found: %s", tc.Name)
 					if hookErr := a.emit(ctx, MessageEvent{
-						Kind:     "tool_result",
-						Status:   "ok",
+						Kind:     EventToolResult,
+						Status:   StatusOK,
 						ToolCall: tc,
 						Err:      tc.Error,
 						Text:     FormatToolResults([]ToolCall{*tc}),
@@ -259,10 +258,9 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 					continue
 				}
 
-				// Send a copy: the loop still mutates tc (Result, Error, Duration)
-				// after this point, and a hook that keeps the event must not see that.
+				// Copy: the loop sets Result, Error and Duration on tc later.
 				started := *tc
-				if hookErr := a.emit(ctx, MessageEvent{Kind: "tool_started", Status: "ok", ToolCall: &started}); hookErr != nil {
+				if hookErr := a.emit(ctx, MessageEvent{Kind: EventToolStarted, Status: StatusOK, ToolCall: &started}); hookErr != nil {
 					step.ToolsLatency = totalToolsLatency
 					return onMessageFailed(&step, stepStart, hookErr)
 				}
@@ -296,8 +294,8 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 				step.ToolCalls = append(step.ToolCalls, *tc)
 
 				if hookErr := a.emit(ctx, MessageEvent{
-					Kind:     "tool_result",
-					Status:   "ok",
+					Kind:     EventToolResult,
+					Status:   StatusOK,
 					ToolCall: tc,
 					Latency:  tc.Duration,
 					Err:      tc.Error,
@@ -367,7 +365,7 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 			finalStep.LLMLatency = time.Since(finalLLMStart)
 			if finalErr != nil {
 				if a.onMessage != nil {
-					_ = a.onMessage(ctx, MessageEvent{Kind: "message", Role: "assistant", Status: "failed", Err: finalErr, Latency: finalStep.LLMLatency})
+					_ = a.onMessage(ctx, MessageEvent{Kind: EventMessage, Role: RoleAssistant, Status: StatusFailed, Err: finalErr, Latency: finalStep.LLMLatency})
 				}
 				finalStep.Error = finalErr.Error()
 				finalStep.Duration = time.Since(finalStepStart)
@@ -381,9 +379,9 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 			finalStep.Output = finalResp.Content
 
 			if hookErr := a.emit(ctx, MessageEvent{
-				Kind:    "message",
-				Role:    "assistant",
-				Status:  "ok",
+				Kind:    EventMessage,
+				Role:    RoleAssistant,
+				Status:  StatusOK,
 				Text:    finalResp.Content,
 				Usage:   finalResp.Usage,
 				Latency: finalStep.LLMLatency,
@@ -523,8 +521,7 @@ func formatToolCalls(calls []ToolCall) string {
 	return strings.Join(parts, "\n")
 }
 
-// emit calls the OnMessage hook, if set, returning its error unwrapped.
-// Callers wrap it once (see onMessageFailed) before returning from Execute.
+// emit calls OnMessage, if set, and returns its error unwrapped.
 func (a *LLMAgent) emit(ctx context.Context, ev MessageEvent) error {
 	if a.onMessage == nil {
 		return nil

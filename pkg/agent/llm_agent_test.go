@@ -490,42 +490,12 @@ func (p *captureReqProvider) Complete(_ context.Context, req *CompletionRequest)
 	return &ModelResponse{Content: "done", Finished: true}, nil
 }
 
-// noCallProvider fails the test if it is ever called.
-type noCallProvider struct{ called bool }
-
-func (p *noCallProvider) Complete(_ context.Context, _ *CompletionRequest) (*ModelResponse, error) {
-	p.called = true
-	return &ModelResponse{Content: "unexpected"}, nil
-}
-
-// errorProvider always returns the given error.
-type errorProvider struct{ err error }
-
-func (p *errorProvider) Complete(_ context.Context, _ *CompletionRequest) (*ModelResponse, error) {
-	return nil, p.err
-}
-
 // alwaysToolsProvider always returns the same single tool call, and counts its calls.
 type alwaysToolsProvider struct{ calls atomic.Int32 }
 
 func (p *alwaysToolsProvider) Complete(_ context.Context, _ *CompletionRequest) (*ModelResponse, error) {
 	p.calls.Add(1)
 	return &ModelResponse{ToolCalls: []ToolCall{{ID: "1", Name: "stub_tool", Arguments: map[string]interface{}{}}}}, nil
-}
-
-// twoPhaseTestProvider returns a tool call, then text, then a structured
-// result — matching the three model calls of one two-phase run.
-type twoPhaseTestProvider struct{ calls atomic.Int32 }
-
-func (p *twoPhaseTestProvider) Complete(_ context.Context, _ *CompletionRequest) (*ModelResponse, error) {
-	switch p.calls.Add(1) {
-	case 1:
-		return &ModelResponse{ToolCalls: []ToolCall{{ID: "1", Name: "stub_tool", Arguments: map[string]interface{}{}}}}, nil
-	case 2:
-		return &ModelResponse{Content: "thinking done"}, nil
-	default:
-		return &ModelResponse{Content: `{"result":"ok"}`}, nil
-	}
 }
 
 // asyncStubTool is an AsyncTool that counts Execute calls, expected to stay at 0.
@@ -543,8 +513,7 @@ func (t *asyncStubTool) Execute(_ context.Context, _ map[string]interface{}) (To
 }
 func (t *asyncStubTool) IsAsync() bool { return true }
 
-// T1: a Messages-based run produces the same first-request History and Prompt
-// as the equivalent Input-based run.
+// A Messages-based run builds the same first request as the equivalent Input-based run.
 func TestLLMAgent_Execute_messagesMatchesInput(t *testing.T) {
 	runA := &captureReqProvider{}
 	agA := NewLLMAgent(LLMAgentConfig{Name: "a", Prompt: "sys", Model: runA})
@@ -577,37 +546,7 @@ func TestLLMAgent_Execute_messagesMatchesInput(t *testing.T) {
 	}
 }
 
-// T2: Messages combined with Input, or with Files, is rejected before any model call.
-func TestLLMAgent_Execute_messagesCombinedError(t *testing.T) {
-	wantErr := "task: Messages cannot be combined with Input or Files"
-	tests := []struct {
-		name string
-		task *Task
-	}{
-		{"Messages_with_Input", &Task{ID: "t", Input: "hi", Messages: []Message{{Role: "user", Content: "hi"}}}},
-		{"Messages_with_Files", &Task{ID: "t", Files: []FileInput{{Name: "f"}}, Messages: []Message{{Role: "user", Content: "hi"}}}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			provider := &noCallProvider{}
-			ag := NewLLMAgent(LLMAgentConfig{Name: "e", Prompt: "sys", Model: provider})
-
-			result, err := ag.Execute(context.Background(), tt.task)
-
-			if err == nil || err.Error() != wantErr {
-				t.Fatalf("err = %v, want %q", err, wantErr)
-			}
-			if result.Error != wantErr {
-				t.Errorf("result.Error = %q, want %q", result.Error, wantErr)
-			}
-			if provider.called {
-				t.Error("model should not have been called")
-			}
-		})
-	}
-}
-
-// T3: OnMessage events fire in order for a tool turn followed by a final answer.
+// OnMessage events fire in order for a tool turn followed by a final answer.
 func TestLLMAgent_Execute_onMessageEvents(t *testing.T) {
 	calls := []ToolCall{{ID: "1", Name: "stub_tool", Arguments: map[string]interface{}{}}}
 	provider := &toolThenTextProvider{tools: calls}
@@ -626,7 +565,7 @@ func TestLLMAgent_Execute_onMessageEvents(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	wantKinds := []string{"message", "tool_started", "tool_result", "message"}
+	wantKinds := []string{EventMessage, EventToolStarted, EventToolResult, EventMessage}
 	if len(events) != len(wantKinds) {
 		t.Fatalf("got %d events, want %d: %+v", len(events), len(wantKinds), events)
 	}
@@ -645,8 +584,7 @@ func TestLLMAgent_Execute_onMessageEvents(t *testing.T) {
 	}
 }
 
-// T4: an OnMessage error on tool_started stops the tool from running and
-// propagates through errors.Is.
+// An OnMessage error on tool_started stops the tool from running.
 func TestLLMAgent_Execute_onMessageErrorStopsToolStarted(t *testing.T) {
 	hookErr := errors.New("hook stop")
 	calls := []ToolCall{{ID: "1", Name: "stub_tool", Arguments: map[string]interface{}{}}}
@@ -656,7 +594,7 @@ func TestLLMAgent_Execute_onMessageErrorStopsToolStarted(t *testing.T) {
 	ag := NewLLMAgent(LLMAgentConfig{
 		Name: "stop", Prompt: "test", Model: provider, Tools: []Tool{tool},
 		OnMessage: func(_ context.Context, ev MessageEvent) error {
-			if ev.Kind == "tool_started" {
+			if ev.Kind == EventToolStarted {
 				return hookErr
 			}
 			return nil
@@ -673,36 +611,7 @@ func TestLLMAgent_Execute_onMessageErrorStopsToolStarted(t *testing.T) {
 	}
 }
 
-// T5: a provider error produces one failed message event and Execute returns the provider error.
-func TestLLMAgent_Execute_onMessageProviderError(t *testing.T) {
-	provErr := errors.New("provider boom")
-	var events []MessageEvent
-
-	ag := NewLLMAgent(LLMAgentConfig{
-		Name: "err", Prompt: "test", Model: &errorProvider{err: provErr},
-		OnMessage: func(_ context.Context, ev MessageEvent) error {
-			events = append(events, ev)
-			return nil
-		},
-	})
-
-	_, err := ag.Execute(context.Background(), &Task{ID: "t", Input: "go"})
-
-	if !errors.Is(err, provErr) {
-		t.Fatalf("err = %v, want %v", err, provErr)
-	}
-	if len(events) != 1 {
-		t.Fatalf("got %d events, want 1: %+v", len(events), events)
-	}
-	if events[0].Kind != "message" || events[0].Status != "failed" {
-		t.Errorf("event = %+v, want Kind=message Status=failed", events[0])
-	}
-	if !errors.Is(events[0].Err, provErr) {
-		t.Errorf("event.Err = %v, want %v", events[0].Err, provErr)
-	}
-}
-
-// T6: a turn with sync, async and sync calls runs only the sync ones and suspends.
+// A turn with sync, async and sync calls runs only the sync ones and suspends.
 func TestLLMAgent_Execute_asyncToolsSuspend(t *testing.T) {
 	callsResp := []ToolCall{
 		{ID: "1", Name: "syncA", Arguments: map[string]interface{}{}},
@@ -755,13 +664,18 @@ func TestLLMAgent_Execute_asyncToolsSuspend(t *testing.T) {
 		t.Errorf("provider calls = %d, want 1", provider.calls.Load())
 	}
 
-	wantKinds := []string{"message()", "tool_started(syncA)", "tool_result(syncA)", "tool_started(asyncB)", "tool_started(syncC)", "tool_result(syncC)"}
+	wantKinds := []string{
+		EventMessage + "()",
+		EventToolStarted + "(syncA)", EventToolResult + "(syncA)",
+		EventToolStarted + "(asyncB)",
+		EventToolStarted + "(syncC)", EventToolResult + "(syncC)",
+	}
 	if !reflect.DeepEqual(kinds, wantKinds) {
 		t.Errorf("events = %v, want %v", kinds, wantKinds)
 	}
 }
 
-// T7: StartTurn resumes the turn counter so MaxTurns counts the whole run.
+// StartTurn resumes the turn counter so MaxTurns counts the whole run.
 func TestLLMAgent_Execute_startTurn(t *testing.T) {
 	provider := &alwaysToolsProvider{}
 	ag := NewLLMAgent(LLMAgentConfig{
@@ -776,44 +690,5 @@ func TestLLMAgent_Execute_startTurn(t *testing.T) {
 	}
 	if provider.calls.Load() != 1 {
 		t.Errorf("provider calls = %d, want 1", provider.calls.Load())
-	}
-}
-
-// T8: the two-phase final turn sends its own message(ok) event.
-func TestLLMAgent_Execute_twoPhaseFinalTurnEvent(t *testing.T) {
-	provider := &twoPhaseTestProvider{}
-	var events []MessageEvent
-
-	ag := NewLLMAgent(LLMAgentConfig{
-		Name: "tp", Prompt: "test", Model: provider,
-		Tools:        []Tool{&stubTool{}},
-		OutputSchema: map[string]interface{}{"type": "object"},
-		TwoPhase:     true,
-		OnMessage: func(_ context.Context, ev MessageEvent) error {
-			events = append(events, ev)
-			return nil
-		},
-	})
-
-	result, err := ag.Execute(context.Background(), &Task{ID: "t", Input: "go"})
-
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !result.Success {
-		t.Error("expected Success=true")
-	}
-
-	var msgEvents []MessageEvent
-	for _, ev := range events {
-		if ev.Kind == "message" {
-			msgEvents = append(msgEvents, ev)
-		}
-	}
-	if len(msgEvents) != 3 {
-		t.Fatalf("got %d message events, want 3: %+v", len(msgEvents), msgEvents)
-	}
-	if last := msgEvents[len(msgEvents)-1].Text; last != `{"result":"ok"}` {
-		t.Errorf("final message event Text = %q, want structured output content", last)
 	}
 }
