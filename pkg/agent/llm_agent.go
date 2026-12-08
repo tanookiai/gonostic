@@ -98,6 +98,18 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 		return result, err
 	}
 
+	// onMessageFailed finalizes the given step after an OnMessage hook error:
+	// it records the step, sets result.Error, and wraps the hook error once
+	// with %w so callers can match it with errors.Is.
+	onMessageFailed := func(step *ExecutionStep, stepStart time.Time, hookErr error) (*Result, error) {
+		wrapped := fmt.Errorf("on message: %w", hookErr)
+		step.Error = wrapped.Error()
+		step.Duration = time.Since(stepStart)
+		result.Steps = append(result.Steps, *step)
+		result.Error = wrapped.Error()
+		return result, wrapped
+	}
+
 	// Build initial prompt with state injection
 	systemPrompt := a.injectState(task.State)
 
@@ -218,11 +230,7 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 			Usage:   resp.Usage,
 			Latency: step.LLMLatency,
 		}); hookErr != nil {
-			step.Error = hookErr.Error()
-			step.Duration = time.Since(stepStart)
-			result.Steps = append(result.Steps, step)
-			result.Error = hookErr.Error()
-			return result, hookErr
+			return onMessageFailed(&step, stepStart, hookErr)
 		}
 
 		// Handle tool calls
@@ -246,22 +254,17 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 						Text:     FormatToolResults([]ToolCall{*tc}),
 					}); hookErr != nil {
 						step.ToolsLatency = totalToolsLatency
-						step.Error = hookErr.Error()
-						step.Duration = time.Since(stepStart)
-						result.Steps = append(result.Steps, step)
-						result.Error = hookErr.Error()
-						return result, hookErr
+						return onMessageFailed(&step, stepStart, hookErr)
 					}
 					continue
 				}
 
-				if hookErr := a.emit(ctx, MessageEvent{Kind: "tool_started", Status: "ok", ToolCall: tc}); hookErr != nil {
+				// Send a copy: the loop still mutates tc (Result, Error, Duration)
+				// after this point, and a hook that keeps the event must not see that.
+				started := *tc
+				if hookErr := a.emit(ctx, MessageEvent{Kind: "tool_started", Status: "ok", ToolCall: &started}); hookErr != nil {
 					step.ToolsLatency = totalToolsLatency
-					step.Error = hookErr.Error()
-					step.Duration = time.Since(stepStart)
-					result.Steps = append(result.Steps, step)
-					result.Error = hookErr.Error()
-					return result, hookErr
+					return onMessageFailed(&step, stepStart, hookErr)
 				}
 
 				if at, ok := tool.(AsyncTool); ok && at.IsAsync() {
@@ -301,11 +304,7 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 					Text:     FormatToolResults([]ToolCall{*tc}),
 				}); hookErr != nil {
 					step.ToolsLatency = totalToolsLatency
-					step.Error = hookErr.Error()
-					step.Duration = time.Since(stepStart)
-					result.Steps = append(result.Steps, step)
-					result.Error = hookErr.Error()
-					return result, hookErr
+					return onMessageFailed(&step, stepStart, hookErr)
 				}
 			}
 			step.ToolsLatency = totalToolsLatency
@@ -389,11 +388,7 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 				Usage:   finalResp.Usage,
 				Latency: finalStep.LLMLatency,
 			}); hookErr != nil {
-				finalStep.Error = hookErr.Error()
-				finalStep.Duration = time.Since(finalStepStart)
-				result.Steps = append(result.Steps, finalStep)
-				result.Error = hookErr.Error()
-				return result, hookErr
+				return onMessageFailed(&finalStep, finalStepStart, hookErr)
 			}
 
 			finalStep.Duration = time.Since(finalStepStart)
@@ -528,16 +523,13 @@ func formatToolCalls(calls []ToolCall) string {
 	return strings.Join(parts, "\n")
 }
 
-// emit calls the OnMessage hook, if set, and wraps any error it returns so
-// Execute can propagate it with errors.Is support.
+// emit calls the OnMessage hook, if set, returning its error unwrapped.
+// Callers wrap it once (see onMessageFailed) before returning from Execute.
 func (a *LLMAgent) emit(ctx context.Context, ev MessageEvent) error {
 	if a.onMessage == nil {
 		return nil
 	}
-	if err := a.onMessage(ctx, ev); err != nil {
-		return fmt.Errorf("onMessage hook: %w", err)
-	}
-	return nil
+	return a.onMessage(ctx, ev)
 }
 
 // FormatToolResults builds the user-message text that the loop sends for the
