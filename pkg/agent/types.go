@@ -138,7 +138,7 @@ type AsyncTool interface {
 	IsAsync() bool
 }
 
-// MessageEvent Kind, Status and Role values.
+// MessageEvent Kind and Status values, and Message Role values.
 const (
 	EventMessage     = "message"
 	EventToolStarted = "tool_started"
@@ -147,6 +147,8 @@ const (
 	StatusOK     = "ok"
 	StatusFailed = "failed"
 
+	RoleSystem    = "system"
+	RoleUser      = "user"
 	RoleAssistant = "assistant"
 )
 

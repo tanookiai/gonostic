@@ -123,19 +123,19 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 		reqFiles = nil
 		reqPrompt = ""
 		for i := len(task.Messages) - 1; i >= 0; i-- {
-			if task.Messages[i].Role == "user" {
+			if task.Messages[i].Role == RoleUser {
 				reqPrompt = task.Messages[i].Content
 				break
 			}
 		}
 
 		history = make([]Message, 0, len(task.Messages)+1)
-		history = append(history, Message{Role: "system", Content: systemPrompt})
+		history = append(history, Message{Role: RoleSystem, Content: systemPrompt})
 		history = append(history, task.Messages...)
 	} else {
 		// Build user message with files
 		userMsg := Message{
-			Role:    "user",
+			Role:    RoleUser,
 			Content: task.Input,
 			Parts:   []Part{},
 		}
@@ -149,7 +149,7 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 		}
 
 		history = []Message{
-			{Role: "system", Content: systemPrompt},
+			{Role: RoleSystem, Content: systemPrompt},
 			userMsg,
 		}
 	}
@@ -320,11 +320,11 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 
 			// Add results to conversation
 			history = append(history, Message{
-				Role:    "assistant",
+				Role:    RoleAssistant,
 				Content: formatToolCalls(resp.ToolCalls),
 			})
 			history = append(history, Message{
-				Role:    "user",
+				Role:    RoleUser,
 				Content: FormatToolResults(resp.ToolCalls),
 				Parts:   resultParts,
 			})
