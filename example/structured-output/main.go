@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sultanfariz/gonostic/pkg/agent"
+	"github.com/tanookiai/gonostic/pkg/agent"
 )
 
 // ProductInfo represents the structured output we expect from the agent
@@ -105,7 +105,7 @@ Make sure to identify:
 If information is not explicitly stated, make reasonable inferences based on context.`,
 		OutputSchema: productSchema,
 		Model:        provider,
-		MaxTurns: agent.MaxTurnsConfig{Limit: 1}, // Structured output typically needs only one turn
+		MaxTurns:     agent.MaxTurnsConfig{Limit: 1}, // Structured output typically needs only one turn
 	})
 
 	// Example product descriptions to extract

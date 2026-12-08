@@ -1,4 +1,4 @@
-module github.com/sultanfariz/gonostic
+module github.com/tanookiai/gonostic
 
 go 1.24
 

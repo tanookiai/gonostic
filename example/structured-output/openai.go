@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sultanfariz/gonostic/pkg/agent"
+	"github.com/tanookiai/gonostic/pkg/agent"
 )
 
 // ============================================================
@@ -89,8 +89,8 @@ type openaiToolFunctionCall struct {
 }
 
 type responseFormat struct {
-	Type       string                 `json:"type"`
-	JSONSchema *jsonSchemaDefinition  `json:"json_schema,omitempty"`
+	Type       string                `json:"type"`
+	JSONSchema *jsonSchemaDefinition `json:"json_schema,omitempty"`
 }
 
 type jsonSchemaDefinition struct {

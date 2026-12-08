@@ -33,18 +33,34 @@ type Task struct {
 	Config      *ExecutionConfig
 	StartedAt   time.Time
 	CompletedAt time.Time
+
+	// Messages, when set, are the conversation after the system prompt, used
+	// instead of Input and Files. Used to resume a stopped run, wake a paused
+	// run, or continue a chat. Input and Files must be empty when Messages is set.
+	Messages []Message
+
+	// StartTurn is the number of model turns this run already used before this
+	// Execute call. The turn loop starts at StartTurn, so MaxTurns counts the
+	// whole run, not each Execute call. Default 0.
+	StartTurn int
 }
 
 // Result is the final output of an agent execution.
 type Result struct {
-	TaskID        string
-	Success       bool
-	Output        interface{}            // Final result (can be struct, string, map)
-	Artifacts     []Artifact             // Generated files, images, etc.
-	Metadata      map[string]interface{} // Processing metadata
-	Error         string
-	Truncated     bool                   // true when max turns reached; tools were stripped on the final turn
-	Steps         []ExecutionStep        // Audit trail
+	TaskID    string
+	Success   bool
+	Output    interface{}            // Final result (can be struct, string, map)
+	Artifacts []Artifact             // Generated files, images, etc.
+	Metadata  map[string]interface{} // Processing metadata
+	Error     string
+	Truncated bool            // true when max turns reached; tools were stripped on the final turn
+	Steps     []ExecutionStep // Audit trail
+
+	// Suspended is true when the loop stopped to wait for async tool results.
+	// PendingCalls are the async calls of the last turn, in the order the model
+	// asked for them. The caller runs them and resumes with Task.Messages.
+	Suspended    bool
+	PendingCalls []ToolCall
 
 	// Aggregated metrics
 	TotalLLMLatency   time.Duration // Total time spent on LLM calls across all steps
@@ -80,7 +96,7 @@ type ExecutionConfig struct {
 
 // Artifact represents generated content (files, images, etc.).
 type Artifact struct {
-	Type     string      // "text", "image", "video", "code", etc.
+	Type     string // "text", "image", "video", "code", etc.
 	MimeType string
 	Content  interface{} // Content or reference
 	Metadata map[string]interface{}
@@ -113,6 +129,25 @@ type Tool interface {
 	Description() string
 	Schema() interface{} // JSON schema for parameters
 	Execute(ctx context.Context, args map[string]interface{}) (ToolResult, error)
+}
+
+// AsyncTool is implemented by tools whose result arrives later, from outside
+// the loop (for example a job on another worker). The loop never executes
+// them: it reports them as pending and suspends.
+type AsyncTool interface {
+	IsAsync() bool
+}
+
+// MessageEvent is one message produced by the agent loop.
+type MessageEvent struct {
+	Kind     string        // "message", "tool_started", "tool_result"
+	Role     string        // "assistant" for Kind "message"; "" otherwise
+	Status   string        // "ok" or "failed"
+	Text     string        // exact text the loop put in the history for this message
+	ToolCall *ToolCall     // set for "tool_started" and "tool_result"; nil otherwise
+	Usage    *TokenUsage   // set for Kind "message" with Status "ok"
+	Latency  time.Duration // model latency for Kind "message"; tool duration for "tool_result"
+	Err      error         // provider error for a failed "message"; tool error for "tool_result"
 }
 
 // CompletionRequest encapsulates all parameters for LLM completion.
