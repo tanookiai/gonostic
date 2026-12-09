@@ -1,6 +1,6 @@
 # gonostic
 
-A Go framework for building AI agent systems with tool use, orchestration, and async execution.
+A Go library for an LLM agent loop with tool use, structured output and tiered provider fallback.
 
 ## Installation
 
@@ -18,7 +18,6 @@ All agents implement this interface:
 type Agent interface {
     Name() string
     Execute(ctx context.Context, task *Task) (*Result, error)
-    SubAgents() []Agent
 }
 ```
 
@@ -38,7 +37,7 @@ task := &agent.Task{
     },
 }
 
-// Result contains output, artifacts, execution audit trail, and metrics
+// Result contains output, execution audit trail, and metrics
 result, err := myAgent.Execute(ctx, task)
 fmt.Println(result.Output)
 fmt.Println(result.Success)
@@ -71,7 +70,7 @@ type ToolResult struct {
     // Parts are extra content, such as images, sent to the model with the tool
     // results on the next user message. Parts are never serialised.
     Parts []Part `json:"-"`
-    // Data is the structured payload for the caller and for Task.State.
+    // Data is the structured payload for the caller.
     Data interface{}
 }
 ```
@@ -96,12 +95,12 @@ func (t *snapshotTool) Execute(ctx context.Context, args map[string]interface{})
 
 ### LLMAgent
 
-A reasoning agent powered by an LLM with tool use and sub-agent delegation:
+A reasoning agent powered by an LLM with tool use:
 
 ```go
 agent := agent.NewLLMAgent(agent.LLMAgentConfig{
     Name:   "assistant",
-    Prompt: "You are a helpful assistant. User context: {user_name}",
+    Prompt: "You are a helpful assistant.", // sent as is
     Model:  myModelProvider, // implements ModelProvider interface
     Tools:  []agent.Tool{searchTool, calcTool},
     MaxTurns: 10,
@@ -130,102 +129,9 @@ agent := agent.NewLLMAgent(agent.LLMAgentConfig{
 ```
 
 **Features:**
-- State injection into prompts via `{placeholder}` syntax
-- Automatic tool execution and state updates
-- Sub-agent delegation (responds to "delegate to <agent-name>" in LLM output)
-- Artifact extraction from state
+- Automatic tool execution
 - Multimodal input support (images, PDFs, etc.)
 - Structured output via JSON schema
-
-### SequentialAgent
-
-Runs agents in order, passing accumulated state:
-
-```go
-pipeline := agent.NewSequentialAgent("data-pipeline", []agent.Agent{
-    fetchAgent,
-    transformAgent,
-    storeAgent,
-})
-```
-
-### ParallelAgent
-
-Runs agents concurrently with isolated state copies:
-
-```go
-parallel := agent.NewParallelAgent("multi-search", []agent.Agent{
-    webSearchAgent,
-    dbSearchAgent,
-    cacheSearchAgent,
-})
-
-// Result.Output is map[string]interface{} with each agent's output
-```
-
-### PipelineAgent
-
-Chains agents where each output becomes the next input:
-
-```go
-pipeline := agent.NewPipelineAgent("etl", []agent.Agent{
-    extractAgent,  // output: raw data
-    transformAgent, // input: raw data, output: cleaned data
-    loadAgent,      // input: cleaned data
-})
-```
-
-## Async Execution
-
-The `Executor` manages async task execution with a worker pool:
-
-```go
-exec := agent.NewExecutor(myAgent, 5) // 5 workers
-
-// Async submission
-taskID, _ := exec.Submit("Process this", params, config)
-
-// Check status
-status, _ := exec.GetStatus(taskID)
-// JobPending | JobRunning | JobCompleted | JobFailed
-
-// Get result (blocks until complete)
-result, err := exec.GetResult(taskID)
-
-// Or execute synchronously
-result, err := exec.ExecuteSync(ctx, "Process this", params)
-```
-
-## Session-Based Agents
-
-For interactive, stateful conversations, use `SessionAgent`:
-
-```go
-type SessionAgent interface {
-    Name() string
-    Run(ctx context.Context, inv *Invocation) (*Response, error)
-    Agents() []SessionAgent
-}
-```
-
-With thread-safe state management:
-
-```go
-state := agent.NewMapState()
-state.Set("user_id", "123")
-
-inv := &agent.Invocation{
-    SessionID: "session-abc",
-    UserID:    "user-123",
-    Input:     &agent.Message{Role: "user", Content: "Hello"},
-    State:     state,
-    Config: &agent.RunConfig{
-        MaxIterations: 10,
-        StreamingMode: agent.StreamingModeFull,
-        EnableMemory:  true,
-    },
-}
-```
 
 ## TieredProvider
 
@@ -300,12 +206,23 @@ func (p *MyProvider) Complete(ctx context.Context, req *CompletionRequest) (*Mod
 
 ## Migrating from v0.2.x
 
-Four edits:
+Three edits:
 
-1. Change the return type of every `Tool.Execute` from `(interface{}, error)` to `(ToolResult, error)`. Wrap the old value in `ToolResult{Data: value}` or `ToolResult{Text: text}`. Use `Data` to keep the old `Task.State` behaviour, because a result with only `Text` does not write to State.
+1. Change the return type of every `Tool.Execute` from `(interface{}, error)` to `(ToolResult, error)`. Wrap the old value in `ToolResult{Data: value}` or `ToolResult{Text: text}`.
 2. `ToolCall.Result` is now a `ToolResult`. Read the old value from `tc.Result.Data`.
 3. Set `Part.Data` to `[]byte` for images.
-4. `Task.State` is now a `TaskState` value, never nil. Use `task.State.Get`, `Set`, `Merge` and `Range`. Remove any line that builds `State` by hand.
+
+## Removed in v0.5.0
+
+These were not used and are removed:
+
+- `SequentialAgent`, `ParallelAgent`, `PipelineAgent` and their constructors.
+- `Executor`, `NewExecutor`, `Job` and the job statuses.
+- `SessionAgent` and the other types in `session.go`.
+- `MapState`, `NewMapState`, `NewMapStateFrom`, `TaskState` and `Task.State`.
+- `LLMAgentConfig.SubAgents`, `Agent.SubAgents()` and the "delegate to" sub-agent path.
+- Prompt placeholders: the system prompt is sent as written, so `{name}` is no longer replaced.
+- Artifact extraction: `Result.Artifacts` stays, but `LLMAgent` leaves it empty.
 
 ## License
 

@@ -228,80 +228,20 @@ func TestAgent_FormatToolResults(t *testing.T) {
 	}
 }
 
-func TestLLMAgent_Execute_state(t *testing.T) {
-	tests := []struct {
-		name    string
-		state   TaskState
-		tools   []spec
-		calls   []ToolCall
-		want    map[string]interface{}
-		wantErr error
-	}{
-		{
-			name:  "Success_map_data_merges_keys",
-			state: TaskState{data: map[string]interface{}{"seed": 1}},
-			tools: []spec{{name: "map_tool", res: ToolResult{Data: map[string]interface{}{"k": "v"}}}},
-			calls: []ToolCall{{ID: "1", Name: "map_tool", Arguments: map[string]interface{}{}}},
-			want:  map[string]interface{}{"seed": 1, "k": "v"},
-		},
-		{
-			name:  "Success_non_map_data_stored_under_tool_result_key",
-			tools: []spec{{name: "str_tool", res: ToolResult{Data: "x"}}},
-			calls: []ToolCall{{ID: "1", Name: "str_tool", Arguments: map[string]interface{}{}}},
-			want:  map[string]interface{}{"str_tool_result": "x"},
-		},
-		{
-			name:  "Success_nil_data_with_text_leaves_state_empty",
-			tools: []spec{{name: "text_tool", res: ToolResult{Text: "hi"}}},
-			calls: []ToolCall{{ID: "1", Name: "text_tool", Arguments: map[string]interface{}{}}},
-			want:  map[string]interface{}{},
-		},
-		{
-			name:  "Success_zero_state_task",
-			state: TaskState{},
-			tools: []spec{
-				{name: "map_tool", res: ToolResult{Data: map[string]interface{}{"k": "v"}}},
-				{name: "str_tool", res: ToolResult{Data: "x"}},
-			},
-			calls: []ToolCall{
-				{ID: "1", Name: "map_tool", Arguments: map[string]interface{}{}},
-				{ID: "2", Name: "str_tool", Arguments: map[string]interface{}{}},
-			},
-			want: map[string]interface{}{"k": "v", "str_tool_result": "x"},
-		},
+func TestLLMAgent_Execute_systemPromptUnchanged(t *testing.T) {
+	const prompt = "Keep {brace} as written."
+	provider := &captureReqProvider{}
+	ag := NewLLMAgent(LLMAgentConfig{Name: "prompt", Prompt: prompt, Model: provider})
+
+	if _, err := ag.Execute(context.Background(), &Task{ID: "t1", Input: "go"}); err != nil {
+		t.Fatalf("Execute: %v", err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			provider := &toolThenTextProvider{tools: tt.calls}
-			var tools []Tool
-			named := map[string]*namedTool{}
-			for _, s := range tt.tools {
-				nt := &namedTool{name: s.name, res: s.res}
-				named[s.name] = nt
-				tools = append(tools, nt)
-			}
-			ag := NewLLMAgent(LLMAgentConfig{Name: "state", Prompt: "test", Model: provider, Tools: tools})
-			task := &Task{ID: "t1", Input: "go", State: tt.state}
 
-			_, err := ag.Execute(context.Background(), task)
-
-			if !errors.Is(err, tt.wantErr) {
-				t.Fatalf("err = %v, want %v", err, tt.wantErr)
-			}
-			if got := provider.calls.Load(); got != 2 {
-				t.Errorf("provider calls = %d, want 2", got)
-			}
-			for name, nt := range named {
-				if got := nt.calls.Load(); got != 1 {
-					t.Errorf("tool %s calls = %d, want 1", name, got)
-				}
-			}
-			got := map[string]interface{}{}
-			task.State.Range(func(k string, v interface{}) { got[k] = v })
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("state = %v, want %v", got, tt.want)
-			}
-		})
+	if len(provider.reqs) != 1 || len(provider.reqs[0].History) == 0 {
+		t.Fatalf("requests = %+v, want one with history", provider.reqs)
+	}
+	if got := provider.reqs[0].History[0]; got.Role != RoleSystem || got.Content != prompt {
+		t.Errorf("system message = %+v, want role %q content %q", got, RoleSystem, prompt)
 	}
 }
 
