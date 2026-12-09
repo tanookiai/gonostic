@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/sultanfariz/gonostic/pkg/agent"
+	"github.com/tanookiai/gonostic/pkg/agent"
 )
 
 // ============================================================
@@ -60,11 +60,11 @@ type SearchResponse struct {
 		Normalized string `json:"normalized"`
 		Display    string `json:"display"`
 	} `json:"query"`
-	Type    string         `json:"type"`
-	Web     WebResults     `json:"web"`
-	News    []NewsResult   `json:"news,omitempty"`
-	Images  []ImageResult  `json:"images,omitempty"`
-	Videos  []VideoResult  `json:"videos,omitempty"`
+	Type   string        `json:"type"`
+	Web    WebResults    `json:"web"`
+	News   []NewsResult  `json:"news,omitempty"`
+	Images []ImageResult `json:"images,omitempty"`
+	Videos []VideoResult `json:"videos,omitempty"`
 }
 
 type WebResults struct {
@@ -74,20 +74,20 @@ type WebResults struct {
 }
 
 type WebResult struct {
-	Title           string            `json:"title"`
-	URL             string            `json:"url"`
-	IsSourceLocal   bool              `json:"is_source_local"`
-	IsSourceBoth    bool              `json:"is_source_both"`
-	Description     string            `json:"description"`
-	PageAge         string            `json:"page_age,omitempty"`
-	Language        string            `json:"language,omitempty"`
-	FamilyFriendly  bool              `json:"family_friendly"`
-	Type            string            `json:"type"`
-	Subtype         string            `json:"subtype,omitempty"`
-	IsLive          bool              `json:"is_live"`
-	MetaURL         MetaURL           `json:"meta_url"`
-	Age             string            `json:"age,omitempty"`
-	ExtraSnippets   []string          `json:"extra_snippets,omitempty"`
+	Title          string   `json:"title"`
+	URL            string   `json:"url"`
+	IsSourceLocal  bool     `json:"is_source_local"`
+	IsSourceBoth   bool     `json:"is_source_both"`
+	Description    string   `json:"description"`
+	PageAge        string   `json:"page_age,omitempty"`
+	Language       string   `json:"language,omitempty"`
+	FamilyFriendly bool     `json:"family_friendly"`
+	Type           string   `json:"type"`
+	Subtype        string   `json:"subtype,omitempty"`
+	IsLive         bool     `json:"is_live"`
+	MetaURL        MetaURL  `json:"meta_url"`
+	Age            string   `json:"age,omitempty"`
+	ExtraSnippets  []string `json:"extra_snippets,omitempty"`
 }
 
 type MetaURL struct {

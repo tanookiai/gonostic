@@ -11,7 +11,7 @@ import (
 // permanentErr is a non-retryable error.
 type permanentErr struct{ msg string }
 
-func (e *permanentErr) Error() string  { return e.msg }
+func (e *permanentErr) Error() string   { return e.msg }
 func (e *permanentErr) Retryable() bool { return false }
 
 // nonRetryableProvider always returns a non-retryable error.
@@ -160,8 +160,8 @@ func TestTierFallback(t *testing.T) {
 		BackoffMultiplier: 1.0,
 	}
 	tp := NewTieredProvider([][]ModelProvider{
-		{fail},     // tier 0
-		{succeed},  // tier 1
+		{fail},    // tier 0
+		{succeed}, // tier 1
 	}, cfg)
 
 	resp, err := tp.Complete(context.Background(), &CompletionRequest{})

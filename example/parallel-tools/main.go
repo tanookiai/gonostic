@@ -23,7 +23,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/sultanfariz/gonostic/pkg/agent"
+	"github.com/tanookiai/gonostic/pkg/agent"
 )
 
 // ============================================================

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sultanfariz/gonostic/pkg/agent"
+	"github.com/tanookiai/gonostic/pkg/agent"
 )
 
 // ============================================================
@@ -51,9 +51,9 @@ func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIModelProvider {
 }
 
 type openaiMessage struct {
-	Role      string            `json:"role"`
-	Content   interface{}       `json:"content"`
-	ToolCalls []openaiToolCall  `json:"tool_calls,omitempty"`
+	Role      string           `json:"role"`
+	Content   interface{}      `json:"content"`
+	ToolCalls []openaiToolCall `json:"tool_calls,omitempty"`
 }
 
 type contentPart struct {
@@ -67,8 +67,8 @@ type imageURL struct {
 }
 
 type openaiTool struct {
-	Type     string              `json:"type"`
-	Function openaiToolFunction  `json:"function"`
+	Type     string             `json:"type"`
+	Function openaiToolFunction `json:"function"`
 }
 
 type openaiToolFunction struct {
@@ -89,7 +89,7 @@ type openaiToolFunctionCall struct {
 }
 
 type openaiRequest struct {
-	Model      string         `json:"model"`
+	Model      string          `json:"model"`
 	Messages   []openaiMessage `json:"messages"`
 	Tools      []openaiTool    `json:"tools,omitempty"`
 	ToolChoice interface{}     `json:"tool_choice,omitempty"`
@@ -97,12 +97,12 @@ type openaiRequest struct {
 }
 
 type openaiResponse struct {
-	ID      string             `json:"id"`
-	Object  string             `json:"object"`
-	Created int64              `json:"created"`
-	Model   string             `json:"model"`
-	Choices []openaiChoice     `json:"choices"`
-	Usage   openaiUsage        `json:"usage"`
+	ID      string               `json:"id"`
+	Object  string               `json:"object"`
+	Created int64                `json:"created"`
+	Model   string               `json:"model"`
+	Choices []openaiChoice       `json:"choices"`
+	Usage   openaiUsage          `json:"usage"`
 	Error   *openaiErrorResponse `json:"error,omitempty"`
 }
 
@@ -184,8 +184,8 @@ func (m *OpenAIModelProvider) Complete(ctx context.Context, req *agent.Completio
 	}
 
 	reqBody := openaiRequest{
-		Model:    m.model,
-		Messages: messages,
+		Model:     m.model,
+		Messages:  messages,
 		MaxTokens: 4096,
 	}
 

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sultanfariz/gonostic/pkg/agent"
+	"github.com/tanookiai/gonostic/pkg/agent"
 )
 
 func main() {

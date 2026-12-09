@@ -2,29 +2,34 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 )
 
+// hookErrPrefix prefixes the error Execute returns when OnMessage fails.
+const hookErrPrefix = "on message"
+
 // LLMAgent is a reasoning agent powered by an LLM. It iteratively calls the
 // model, executes tool calls, and can delegate to sub-agents.
 type LLMAgent struct {
-	name         string
-	description  string
-	prompt       string
-	outputSchema map[string]interface{} // JSON schema for structured output
-	model        ModelProvider
-	tools        []Tool
-	subAgents    []Agent
+	name             string
+	description      string
+	prompt           string
+	outputSchema     map[string]interface{} // JSON schema for structured output
+	model            ModelProvider
+	tools            []Tool
+	subAgents        []Agent
 	maxTurns         int
 	twoPhase         bool
 	gracefulMaxTurns bool
+	onMessage        func(ctx context.Context, ev MessageEvent) error
 }
 
 // MaxTurnsConfig controls the turn limit and what happens when it is reached.
 type MaxTurnsConfig struct {
-	Limit   int  // maximum number of turns (0 = default 10)
+	Limit    int  // maximum number of turns (0 = default 10)
 	Graceful bool // if true, strip tools on the final turn and return Success=true with Truncated=true instead of an error
 }
 
@@ -45,6 +50,10 @@ type LLMAgentConfig struct {
 	// which would otherwise block real tools from being called.
 	// Default false — both fields sent every turn (standard behavior).
 	TwoPhase bool
+	// OnMessage, when set, is called for every message the loop produces,
+	// before the loop continues. An error stops Execute: Execute returns that
+	// error (wrapped with %w) and makes no further model or tool calls.
+	OnMessage func(ctx context.Context, ev MessageEvent) error
 }
 
 // NewLLMAgent creates a new LLMAgent from the given configuration.
@@ -63,6 +72,7 @@ func NewLLMAgent(cfg LLMAgentConfig) *LLMAgent {
 		maxTurns:         cfg.MaxTurns.Limit,
 		twoPhase:         cfg.TwoPhase,
 		gracefulMaxTurns: cfg.MaxTurns.Graceful,
+		onMessage:        cfg.OnMessage,
 	}
 }
 
@@ -86,27 +96,68 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 		Steps:    []ExecutionStep{},
 	}
 
+	if len(task.Messages) > 0 && (task.Input != "" || len(task.Files) > 0) {
+		err := fmt.Errorf("task: Messages cannot be combined with Input or Files")
+		result.Error = err.Error()
+		return result, err
+	}
+	if task.StartTurn < 0 || task.StartTurn >= a.maxTurns {
+		err := fmt.Errorf("task: StartTurn %d must be in [0, MaxTurns %d)", task.StartTurn, a.maxTurns)
+		result.Error = err.Error()
+		return result, err
+	}
+
+	// One place to record a step and stop the run when a hook rejects it.
+	onMessageFailed := func(step *ExecutionStep, stepStart time.Time, hookErr error) (*Result, error) {
+		wrapped := fmt.Errorf("%s: %w", hookErrPrefix, hookErr)
+		step.Error = wrapped.Error()
+		step.Duration = time.Since(stepStart)
+		result.Steps = append(result.Steps, *step)
+		result.Error = wrapped.Error()
+		return result, wrapped
+	}
+
 	// Build initial prompt with state injection
 	systemPrompt := a.injectState(task.State)
 
-	// Build user message with files
-	userMsg := Message{
-		Role:    "user",
-		Content: task.Input,
-		Parts:   []Part{},
-	}
+	// With Messages, every request uses the last user message as Prompt and no Files.
+	reqPrompt := task.Input
+	reqFiles := task.Files
 
-	// Add file parts to user message
-	for _, file := range task.Files {
-		userMsg.Parts = append(userMsg.Parts, Part{
-			Type: file.Type,
-			Data: file.Content,
-		})
-	}
+	var history []Message
+	if len(task.Messages) > 0 {
+		reqFiles = nil
+		reqPrompt = ""
+		for i := len(task.Messages) - 1; i >= 0; i-- {
+			if task.Messages[i].Role == RoleUser {
+				reqPrompt = task.Messages[i].Content
+				break
+			}
+		}
 
-	history := []Message{
-		{Role: "system", Content: systemPrompt},
-		userMsg,
+		history = make([]Message, 0, len(task.Messages)+1)
+		history = append(history, Message{Role: RoleSystem, Content: systemPrompt})
+		history = append(history, task.Messages...)
+	} else {
+		// Build user message with files
+		userMsg := Message{
+			Role:    RoleUser,
+			Content: task.Input,
+			Parts:   []Part{},
+		}
+
+		// Add file parts to user message
+		for _, file := range task.Files {
+			userMsg.Parts = append(userMsg.Parts, Part{
+				Type: file.Type,
+				Data: file.Content,
+			})
+		}
+
+		history = []Message{
+			{Role: RoleSystem, Content: systemPrompt},
+			userMsg,
+		}
 	}
 
 	// dualMode activates only when TwoPhase is explicitly enabled (opt-in) and the agent
@@ -115,7 +166,7 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 	// when structured output is enforced via a forced tool call that blocks real tools.
 	dualMode := a.twoPhase && len(a.tools) > 0 && a.outputSchema != nil
 
-	for turn := 0; turn < a.maxTurns; turn++ {
+	for turn := task.StartTurn; turn < a.maxTurns; turn++ {
 		stepStart := time.Now()
 		step := ExecutionStep{
 			AgentName: a.name,
@@ -128,8 +179,8 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 
 		// Build completion request
 		req := &CompletionRequest{
-			Prompt:       task.Input,
-			Files:        task.Files,
+			Prompt:       reqPrompt,
+			Files:        reqFiles,
 			Tools:        a.tools,
 			History:      history,
 			OutputSchema: a.outputSchema,
@@ -155,6 +206,9 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 		resp, err := a.model.Complete(ctx, req)
 		step.LLMLatency = time.Since(llmStart)
 		if err != nil {
+			if hookErr := a.emit(ctx, MessageEvent{Kind: EventMessage, Role: RoleAssistant, Status: StatusFailed, Err: err, Latency: step.LLMLatency}); hookErr != nil {
+				err = errors.Join(err, fmt.Errorf("%s: %w", hookErrPrefix, hookErr))
+			}
 			step.Error = err.Error()
 			step.Duration = time.Since(stepStart)
 			result.Steps = append(result.Steps, step)
@@ -169,11 +223,27 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 		step.Action = "reasoning"
 		step.Output = resp.Content
 
+		msgText := resp.Content
+		if len(resp.ToolCalls) > 0 {
+			msgText = formatToolCalls(resp.ToolCalls)
+		}
+		if hookErr := a.emit(ctx, MessageEvent{
+			Kind:    EventMessage,
+			Role:    RoleAssistant,
+			Status:  StatusOK,
+			Text:    msgText,
+			Usage:   resp.Usage,
+			Latency: step.LLMLatency,
+		}); hookErr != nil {
+			return onMessageFailed(&step, stepStart, hookErr)
+		}
+
 		// Handle tool calls
 		if len(resp.ToolCalls) > 0 {
 			step.Action = "tool_execution"
 			var totalToolsLatency time.Duration
 			var resultParts []Part
+			var pendingCalls []ToolCall
 
 			for i := range resp.ToolCalls {
 				tc := &resp.ToolCalls[i]
@@ -181,6 +251,29 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 
 				if tool == nil {
 					tc.Error = fmt.Errorf("tool not found: %s", tc.Name)
+					if hookErr := a.emit(ctx, MessageEvent{
+						Kind:     EventToolResult,
+						Status:   StatusOK,
+						ToolCall: tc,
+						Err:      tc.Error,
+						Text:     FormatToolResults([]ToolCall{*tc}),
+					}); hookErr != nil {
+						step.ToolsLatency = totalToolsLatency
+						return onMessageFailed(&step, stepStart, hookErr)
+					}
+					continue
+				}
+
+				// Copy: the loop sets Result, Error and Duration on tc later.
+				started := *tc
+				if hookErr := a.emit(ctx, MessageEvent{Kind: EventToolStarted, Status: StatusOK, ToolCall: &started}); hookErr != nil {
+					step.ToolsLatency = totalToolsLatency
+					return onMessageFailed(&step, stepStart, hookErr)
+				}
+
+				if at, ok := tool.(AsyncTool); ok && at.IsAsync() {
+					pendingCalls = append(pendingCalls, *tc)
+					step.ToolCalls = append(step.ToolCalls, *tc)
 					continue
 				}
 
@@ -205,17 +298,40 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 				}
 
 				step.ToolCalls = append(step.ToolCalls, *tc)
+
+				if hookErr := a.emit(ctx, MessageEvent{
+					Kind:     EventToolResult,
+					Status:   StatusOK,
+					ToolCall: tc,
+					Latency:  tc.Duration,
+					Err:      tc.Error,
+					Text:     FormatToolResults([]ToolCall{*tc}),
+				}); hookErr != nil {
+					step.ToolsLatency = totalToolsLatency
+					return onMessageFailed(&step, stepStart, hookErr)
+				}
 			}
 			step.ToolsLatency = totalToolsLatency
 
+			if len(pendingCalls) > 0 {
+				step.Duration = time.Since(stepStart)
+				result.Steps = append(result.Steps, step)
+				result.Suspended = true
+				result.Success = false
+				result.Output = nil
+				result.PendingCalls = pendingCalls
+				result.aggregateMetrics()
+				return result, nil
+			}
+
 			// Add results to conversation
 			history = append(history, Message{
-				Role:    "assistant",
+				Role:    RoleAssistant,
 				Content: formatToolCalls(resp.ToolCalls),
 			})
 			history = append(history, Message{
-				Role:    "user",
-				Content: formatToolResults(resp.ToolCalls),
+				Role:    RoleUser,
+				Content: FormatToolResults(resp.ToolCalls),
 				Parts:   resultParts,
 			})
 
@@ -240,8 +356,8 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 			}
 
 			finalReq := &CompletionRequest{
-				Prompt:       task.Input,
-				Files:        task.Files,
+				Prompt:       reqPrompt,
+				Files:        reqFiles,
 				Tools:        nil,
 				History:      history,
 				OutputSchema: a.outputSchema,
@@ -254,6 +370,9 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 			finalResp, finalErr := a.model.Complete(ctx, finalReq)
 			finalStep.LLMLatency = time.Since(finalLLMStart)
 			if finalErr != nil {
+				if hookErr := a.emit(ctx, MessageEvent{Kind: EventMessage, Role: RoleAssistant, Status: StatusFailed, Err: finalErr, Latency: finalStep.LLMLatency}); hookErr != nil {
+					finalErr = errors.Join(finalErr, fmt.Errorf("%s: %w", hookErrPrefix, hookErr))
+				}
 				finalStep.Error = finalErr.Error()
 				finalStep.Duration = time.Since(finalStepStart)
 				result.Steps = append(result.Steps, finalStep)
@@ -264,6 +383,18 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 			finalStep.TokenUsage = finalResp.Usage
 			finalStep.StopReason = finalResp.StopReason
 			finalStep.Output = finalResp.Content
+
+			if hookErr := a.emit(ctx, MessageEvent{
+				Kind:    EventMessage,
+				Role:    RoleAssistant,
+				Status:  StatusOK,
+				Text:    finalResp.Content,
+				Usage:   finalResp.Usage,
+				Latency: finalStep.LLMLatency,
+			}); hookErr != nil {
+				return onMessageFailed(&finalStep, finalStepStart, hookErr)
+			}
+
 			finalStep.Duration = time.Since(finalStepStart)
 			result.Steps = append(result.Steps, finalStep)
 
@@ -396,7 +527,17 @@ func formatToolCalls(calls []ToolCall) string {
 	return strings.Join(parts, "\n")
 }
 
-func formatToolResults(calls []ToolCall) string {
+// emit calls OnMessage, if set, and returns its error unwrapped.
+func (a *LLMAgent) emit(ctx context.Context, ev MessageEvent) error {
+	if a.onMessage == nil {
+		return nil
+	}
+	return a.onMessage(ctx, ev)
+}
+
+// FormatToolResults builds the user-message text that the loop sends for the
+// tool results of one turn. Callers use it to build the same bytes again.
+func FormatToolResults(calls []ToolCall) string {
 	var parts []string
 	for _, tc := range calls {
 		if tc.Error != nil {

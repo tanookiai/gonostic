@@ -203,7 +203,7 @@ type spec struct {
 	err  error
 }
 
-func TestAgent_formatToolResults(t *testing.T) {
+func TestAgent_FormatToolResults(t *testing.T) {
 	tests := []struct {
 		name  string
 		calls []ToolCall
@@ -221,7 +221,7 @@ func TestAgent_formatToolResults(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := formatToolResults(tt.calls); got != tt.want {
+			if got := FormatToolResults(tt.calls); got != tt.want {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})
@@ -476,5 +476,254 @@ func TestToolResult_Parts_json(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// captureReqProvider records a copy of every CompletionRequest and always
+// returns a finished text response.
+type captureReqProvider struct {
+	reqs []CompletionRequest
+}
+
+func (p *captureReqProvider) Complete(_ context.Context, req *CompletionRequest) (*ModelResponse, error) {
+	p.reqs = append(p.reqs, *req)
+	return &ModelResponse{Content: "done", Finished: true}, nil
+}
+
+// alwaysToolsProvider always returns the same single tool call, and counts its calls.
+type alwaysToolsProvider struct{ calls atomic.Int32 }
+
+func (p *alwaysToolsProvider) Complete(_ context.Context, _ *CompletionRequest) (*ModelResponse, error) {
+	p.calls.Add(1)
+	return &ModelResponse{ToolCalls: []ToolCall{{ID: "1", Name: "stub_tool", Arguments: map[string]interface{}{}}}}, nil
+}
+
+// asyncStubTool is an AsyncTool that counts Execute calls, expected to stay at 0.
+type asyncStubTool struct {
+	name  string
+	calls atomic.Int32
+}
+
+func (t *asyncStubTool) Name() string        { return t.name }
+func (t *asyncStubTool) Description() string { return "async stub" }
+func (t *asyncStubTool) Schema() interface{} { return nil }
+func (t *asyncStubTool) Execute(_ context.Context, _ map[string]interface{}) (ToolResult, error) {
+	t.calls.Add(1)
+	return ToolResult{}, nil
+}
+func (t *asyncStubTool) IsAsync() bool { return true }
+
+// A Messages-based run builds the same first request as the equivalent Input-based run.
+func TestLLMAgent_Execute_messagesMatchesInput(t *testing.T) {
+	runA := &captureReqProvider{}
+	agA := NewLLMAgent(LLMAgentConfig{Name: "a", Prompt: "sys", Model: runA})
+	if _, err := agA.Execute(context.Background(), &Task{ID: "a", Input: "hi"}); err != nil {
+		t.Fatalf("run A: unexpected error: %v", err)
+	}
+
+	runB := &captureReqProvider{}
+	agB := NewLLMAgent(LLMAgentConfig{Name: "b", Prompt: "sys", Model: runB})
+	taskB := &Task{ID: "b", Messages: []Message{{Role: "user", Content: "hi", Parts: []Part{}}}}
+	if _, err := agB.Execute(context.Background(), taskB); err != nil {
+		t.Fatalf("run B: unexpected error: %v", err)
+	}
+
+	runB2 := &captureReqProvider{}
+	agB2 := NewLLMAgent(LLMAgentConfig{Name: "b2", Prompt: "sys", Model: runB2})
+	taskB2 := &Task{ID: "b2", Input: "", Messages: []Message{{Role: "user", Content: "hi", Parts: []Part{}}}}
+	if _, err := agB2.Execute(context.Background(), taskB2); err != nil {
+		t.Fatalf("run B2: unexpected error: %v", err)
+	}
+
+	if !reflect.DeepEqual(runA.reqs[0].History, runB.reqs[0].History) {
+		t.Errorf("History mismatch: A=%+v B=%+v", runA.reqs[0].History, runB.reqs[0].History)
+	}
+	if runA.reqs[0].Prompt != runB.reqs[0].Prompt {
+		t.Errorf("Prompt mismatch: A=%q B=%q", runA.reqs[0].Prompt, runB.reqs[0].Prompt)
+	}
+	if !reflect.DeepEqual(runB.reqs[0], runB2.reqs[0]) {
+		t.Errorf("B vs B2 (explicit empty Input) mismatch: %+v vs %+v", runB.reqs[0], runB2.reqs[0])
+	}
+}
+
+// OnMessage events fire in order for a tool turn followed by a final answer.
+func TestLLMAgent_Execute_onMessageEvents(t *testing.T) {
+	calls := []ToolCall{{ID: "1", Name: "stub_tool", Arguments: map[string]interface{}{}}}
+	provider := &toolThenTextProvider{tools: calls}
+	tool := &stubTool{}
+	var events []MessageEvent
+
+	ag := NewLLMAgent(LLMAgentConfig{
+		Name: "ev", Prompt: "test", Model: provider, Tools: []Tool{tool},
+		OnMessage: func(_ context.Context, ev MessageEvent) error {
+			events = append(events, ev)
+			return nil
+		},
+	})
+
+	if _, err := ag.Execute(context.Background(), &Task{ID: "t", Input: "go"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	wantKinds := []string{EventMessage, EventToolStarted, EventToolResult, EventMessage}
+	if len(events) != len(wantKinds) {
+		t.Fatalf("got %d events, want %d: %+v", len(events), len(wantKinds), events)
+	}
+	for i, k := range wantKinds {
+		if events[i].Kind != k {
+			t.Errorf("event %d kind = %q, want %q", i, events[i].Kind, k)
+		}
+	}
+
+	wantToolResultText := FormatToolResults([]ToolCall{{Name: "stub_tool", Result: ToolResult{Data: "stub result"}}})
+	if events[2].Text != wantToolResultText {
+		t.Errorf("tool_result Text = %q, want %q", events[2].Text, wantToolResultText)
+	}
+	if events[0].Text != formatToolCalls(calls) {
+		t.Errorf("first message Text = %q, want %q", events[0].Text, formatToolCalls(calls))
+	}
+}
+
+// An OnMessage error on tool_started stops the tool from running.
+func TestLLMAgent_Execute_onMessageErrorStopsToolStarted(t *testing.T) {
+	hookErr := errors.New("hook stop")
+	calls := []ToolCall{{ID: "1", Name: "stub_tool", Arguments: map[string]interface{}{}}}
+	provider := &toolThenTextProvider{tools: calls}
+	tool := &stubTool{}
+
+	ag := NewLLMAgent(LLMAgentConfig{
+		Name: "stop", Prompt: "test", Model: provider, Tools: []Tool{tool},
+		OnMessage: func(_ context.Context, ev MessageEvent) error {
+			if ev.Kind == EventToolStarted {
+				return hookErr
+			}
+			return nil
+		},
+	})
+
+	_, err := ag.Execute(context.Background(), &Task{ID: "t", Input: "go"})
+
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("err = %v, want wrapping %v", err, hookErr)
+	}
+	if tool.calls.Load() != 0 {
+		t.Errorf("tool should not have run, calls = %d", tool.calls.Load())
+	}
+}
+
+// A turn with sync, async and sync calls runs only the sync ones and suspends.
+func TestLLMAgent_Execute_asyncToolsSuspend(t *testing.T) {
+	callsResp := []ToolCall{
+		{ID: "1", Name: "syncA", Arguments: map[string]interface{}{}},
+		{ID: "2", Name: "asyncB", Arguments: map[string]interface{}{}},
+		{ID: "3", Name: "syncC", Arguments: map[string]interface{}{}},
+	}
+	provider := &toolThenTextProvider{tools: callsResp}
+	syncA := &namedTool{name: "syncA", res: ToolResult{Data: "a"}}
+	asyncB := &asyncStubTool{name: "asyncB"}
+	syncC := &namedTool{name: "syncC", res: ToolResult{Data: "c"}}
+	var kinds []string
+
+	ag := NewLLMAgent(LLMAgentConfig{
+		Name: "susp", Prompt: "test", Model: provider,
+		Tools: []Tool{syncA, asyncB, syncC},
+		OnMessage: func(_ context.Context, ev MessageEvent) error {
+			name := ""
+			if ev.ToolCall != nil {
+				name = ev.ToolCall.Name
+			}
+			kinds = append(kinds, ev.Kind+"("+name+")")
+			return nil
+		},
+	})
+
+	result, err := ag.Execute(context.Background(), &Task{ID: "t", Input: "go"})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !result.Suspended {
+		t.Error("expected Suspended=true")
+	}
+	if result.Success {
+		t.Error("expected Success=false")
+	}
+	if result.Output != nil {
+		t.Errorf("expected Output=nil, got %v", result.Output)
+	}
+	if len(result.PendingCalls) != 1 || result.PendingCalls[0].Name != "asyncB" {
+		t.Errorf("PendingCalls = %+v, want only asyncB", result.PendingCalls)
+	}
+	if syncA.calls.Load() != 1 || syncC.calls.Load() != 1 {
+		t.Errorf("sync tool calls = %d,%d, want 1,1", syncA.calls.Load(), syncC.calls.Load())
+	}
+	if asyncB.calls.Load() != 0 {
+		t.Errorf("async tool should not run, calls = %d", asyncB.calls.Load())
+	}
+	if provider.calls.Load() != 1 {
+		t.Errorf("provider calls = %d, want 1", provider.calls.Load())
+	}
+
+	wantKinds := []string{
+		EventMessage + "()",
+		EventToolStarted + "(syncA)", EventToolResult + "(syncA)",
+		EventToolStarted + "(asyncB)",
+		EventToolStarted + "(syncC)", EventToolResult + "(syncC)",
+	}
+	if !reflect.DeepEqual(kinds, wantKinds) {
+		t.Errorf("events = %v, want %v", kinds, wantKinds)
+	}
+}
+
+// StartTurn resumes the turn counter so MaxTurns counts the whole run.
+func TestLLMAgent_Execute_startTurn(t *testing.T) {
+	tests := []struct {
+		name      string
+		startTurn int
+		wantCalls int32
+	}{
+		{name: "resumes the turn count", startTurn: 2, wantCalls: 1},
+		{name: "no turns left", startTurn: 3, wantCalls: 0},
+		{name: "negative", startTurn: -1, wantCalls: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider := &alwaysToolsProvider{}
+			ag := NewLLMAgent(LLMAgentConfig{
+				Name: "st", Prompt: "test", Model: provider, Tools: []Tool{&stubTool{}},
+				MaxTurns: MaxTurnsConfig{Limit: 3, Graceful: true},
+			})
+
+			result, err := ag.Execute(context.Background(), &Task{ID: "t", Input: "go", StartTurn: tt.startTurn})
+
+			if tt.wantCalls == 0 && (err == nil || result.Success) {
+				t.Fatalf("want an error and no success, got err=%v success=%v", err, result.Success)
+			}
+			if got := provider.calls.Load(); got != tt.wantCalls {
+				t.Errorf("provider calls = %d, want %d", got, tt.wantCalls)
+			}
+		})
+	}
+}
+
+type failingProvider struct{ err error }
+
+func (p failingProvider) Complete(context.Context, *CompletionRequest) (*ModelResponse, error) {
+	return nil, p.err
+}
+
+// A hook error on a failed model call is returned together with the provider error.
+func TestLLMAgent_Execute_hookErrorOnFailedCall(t *testing.T) {
+	providerErr := errors.New("provider down")
+	hookErr := errors.New("db down")
+	ag := NewLLMAgent(LLMAgentConfig{
+		Name: "f", Prompt: "test", Model: failingProvider{err: providerErr},
+		OnMessage: func(context.Context, MessageEvent) error { return hookErr },
+	})
+
+	_, err := ag.Execute(context.Background(), &Task{ID: "t", Input: "go"})
+
+	if !errors.Is(err, providerErr) || !errors.Is(err, hookErr) {
+		t.Fatalf("err = %v, want both the provider and the hook error", err)
 	}
 }
