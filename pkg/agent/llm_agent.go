@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -97,6 +98,11 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 
 	if len(task.Messages) > 0 && (task.Input != "" || len(task.Files) > 0) {
 		err := fmt.Errorf("task: Messages cannot be combined with Input or Files")
+		result.Error = err.Error()
+		return result, err
+	}
+	if task.StartTurn < 0 || task.StartTurn >= a.maxTurns {
+		err := fmt.Errorf("task: StartTurn %d must be in [0, MaxTurns %d)", task.StartTurn, a.maxTurns)
 		result.Error = err.Error()
 		return result, err
 	}
@@ -200,8 +206,8 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 		resp, err := a.model.Complete(ctx, req)
 		step.LLMLatency = time.Since(llmStart)
 		if err != nil {
-			if a.onMessage != nil {
-				_ = a.onMessage(ctx, MessageEvent{Kind: EventMessage, Role: RoleAssistant, Status: StatusFailed, Err: err, Latency: step.LLMLatency})
+			if hookErr := a.emit(ctx, MessageEvent{Kind: EventMessage, Role: RoleAssistant, Status: StatusFailed, Err: err, Latency: step.LLMLatency}); hookErr != nil {
+				err = errors.Join(err, fmt.Errorf("%s: %w", hookErrPrefix, hookErr))
 			}
 			step.Error = err.Error()
 			step.Duration = time.Since(stepStart)
@@ -364,8 +370,8 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 			finalResp, finalErr := a.model.Complete(ctx, finalReq)
 			finalStep.LLMLatency = time.Since(finalLLMStart)
 			if finalErr != nil {
-				if a.onMessage != nil {
-					_ = a.onMessage(ctx, MessageEvent{Kind: EventMessage, Role: RoleAssistant, Status: StatusFailed, Err: finalErr, Latency: finalStep.LLMLatency})
+				if hookErr := a.emit(ctx, MessageEvent{Kind: EventMessage, Role: RoleAssistant, Status: StatusFailed, Err: finalErr, Latency: finalStep.LLMLatency}); hookErr != nil {
+					finalErr = errors.Join(finalErr, fmt.Errorf("%s: %w", hookErrPrefix, hookErr))
 				}
 				finalStep.Error = finalErr.Error()
 				finalStep.Duration = time.Since(finalStepStart)

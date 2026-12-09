@@ -677,18 +677,53 @@ func TestLLMAgent_Execute_asyncToolsSuspend(t *testing.T) {
 
 // StartTurn resumes the turn counter so MaxTurns counts the whole run.
 func TestLLMAgent_Execute_startTurn(t *testing.T) {
-	provider := &alwaysToolsProvider{}
+	tests := []struct {
+		name      string
+		startTurn int
+		wantCalls int32
+	}{
+		{name: "resumes the turn count", startTurn: 2, wantCalls: 1},
+		{name: "no turns left", startTurn: 3, wantCalls: 0},
+		{name: "negative", startTurn: -1, wantCalls: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider := &alwaysToolsProvider{}
+			ag := NewLLMAgent(LLMAgentConfig{
+				Name: "st", Prompt: "test", Model: provider, Tools: []Tool{&stubTool{}},
+				MaxTurns: MaxTurnsConfig{Limit: 3, Graceful: true},
+			})
+
+			result, err := ag.Execute(context.Background(), &Task{ID: "t", Input: "go", StartTurn: tt.startTurn})
+
+			if tt.wantCalls == 0 && (err == nil || result.Success) {
+				t.Fatalf("want an error and no success, got err=%v success=%v", err, result.Success)
+			}
+			if got := provider.calls.Load(); got != tt.wantCalls {
+				t.Errorf("provider calls = %d, want %d", got, tt.wantCalls)
+			}
+		})
+	}
+}
+
+type failingProvider struct{ err error }
+
+func (p failingProvider) Complete(context.Context, *CompletionRequest) (*ModelResponse, error) {
+	return nil, p.err
+}
+
+// A hook error on a failed model call is returned together with the provider error.
+func TestLLMAgent_Execute_hookErrorOnFailedCall(t *testing.T) {
+	providerErr := errors.New("provider down")
+	hookErr := errors.New("db down")
 	ag := NewLLMAgent(LLMAgentConfig{
-		Name: "st", Prompt: "test", Model: provider, Tools: []Tool{&stubTool{}},
-		MaxTurns: MaxTurnsConfig{Limit: 3},
+		Name: "f", Prompt: "test", Model: failingProvider{err: providerErr},
+		OnMessage: func(context.Context, MessageEvent) error { return hookErr },
 	})
 
-	_, err := ag.Execute(context.Background(), &Task{ID: "t", Input: "go", StartTurn: 2})
+	_, err := ag.Execute(context.Background(), &Task{ID: "t", Input: "go"})
 
-	if err == nil {
-		t.Fatal("expected max-turns error")
-	}
-	if provider.calls.Load() != 1 {
-		t.Errorf("provider calls = %d, want 1", provider.calls.Load())
+	if !errors.Is(err, providerErr) || !errors.Is(err, hookErr) {
+		t.Fatalf("err = %v, want both the provider and the hook error", err)
 	}
 }
