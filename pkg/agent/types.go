@@ -11,7 +11,6 @@ import (
 type Agent interface {
 	Name() string
 	Execute(ctx context.Context, task *Task) (*Result, error)
-	SubAgents() []Agent
 }
 
 // FileInput represents a file to be passed as input to the LLM.
@@ -29,7 +28,6 @@ type Task struct {
 	Input       string                 // User's minimal prompt
 	Files       []FileInput            // Files to pass as input to LLM (images, PDFs, etc.)
 	Params      map[string]interface{} // Additional parameters
-	State       TaskState              // Working state
 	Config      *ExecutionConfig
 	StartedAt   time.Time
 	CompletedAt time.Time
@@ -119,7 +117,7 @@ type ToolResult struct {
 	// Parts are extra content, such as images, sent to the model with the tool
 	// results on the next user message. Parts are never serialised.
 	Parts []Part `json:"-"`
-	// Data is the structured payload for the caller and for Task.State.
+	// Data is the structured payload for the caller.
 	Data interface{}
 }
 

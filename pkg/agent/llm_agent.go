@@ -20,7 +20,6 @@ type LLMAgent struct {
 	outputSchema     map[string]interface{} // JSON schema for structured output
 	model            ModelProvider
 	tools            []Tool
-	subAgents        []Agent
 	maxTurns         int
 	twoPhase         bool
 	gracefulMaxTurns bool
@@ -41,7 +40,6 @@ type LLMAgentConfig struct {
 	OutputSchema map[string]interface{} // JSON schema for structured output (optional)
 	Model        ModelProvider
 	Tools        []Tool
-	SubAgents    []Agent
 	MaxTurns     MaxTurnsConfig
 	// TwoPhase enables two-phase execution when both Tools and OutputSchema are set.
 	// Phase 1: real tools run freely (OutputSchema suppressed).
@@ -68,7 +66,6 @@ func NewLLMAgent(cfg LLMAgentConfig) *LLMAgent {
 		outputSchema:     cfg.OutputSchema,
 		model:            cfg.Model,
 		tools:            cfg.Tools,
-		subAgents:        cfg.SubAgents,
 		maxTurns:         cfg.MaxTurns.Limit,
 		twoPhase:         cfg.TwoPhase,
 		gracefulMaxTurns: cfg.MaxTurns.Graceful,
@@ -78,10 +75,6 @@ func NewLLMAgent(cfg LLMAgentConfig) *LLMAgent {
 
 func (a *LLMAgent) Name() string {
 	return a.name
-}
-
-func (a *LLMAgent) SubAgents() []Agent {
-	return a.subAgents
 }
 
 func (a *LLMAgent) OutputSchema() map[string]interface{} {
@@ -117,8 +110,7 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 		return result, wrapped
 	}
 
-	// Build initial prompt with state injection
-	systemPrompt := a.injectState(task.State)
+	systemPrompt := a.prompt
 
 	// With Messages, every request uses the last user message as Prompt and no Files.
 	reqPrompt := task.Input
@@ -288,15 +280,6 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 					resultParts = append(resultParts, tcResult.Parts...)
 				}
 
-				// Update task state with result
-				if tcErr == nil && tcResult.Data != nil {
-					if resultMap, ok := tcResult.Data.(map[string]interface{}); ok {
-						task.State.Merge(resultMap)
-					} else {
-						task.State.Set(tc.Name+"_result", tcResult.Data)
-					}
-				}
-
 				step.ToolCalls = append(step.ToolCalls, *tc)
 
 				if hookErr := a.emit(ctx, MessageEvent{
@@ -403,35 +386,8 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 			if a.gracefulMaxTurns && turn == a.maxTurns-1 {
 				result.Truncated = true
 			}
-			result.Artifacts = a.extractArtifacts(task.State)
 			result.aggregateMetrics()
 			return result, nil
-		}
-
-		// Check for sub-agent delegation
-		if strings.Contains(strings.ToLower(resp.Content), "delegate to") {
-			for _, sub := range a.subAgents {
-				if strings.Contains(strings.ToLower(resp.Content), strings.ToLower(sub.Name())) {
-					step.Action = "delegate"
-					step.Output = fmt.Sprintf("Delegating to %s", sub.Name())
-					step.Duration = time.Since(stepStart)
-					result.Steps = append(result.Steps, step)
-
-					// Execute sub-agent
-					subResult, subErr := sub.Execute(ctx, task)
-					if subErr != nil {
-						result.Error = fmt.Sprintf("sub-agent failed: %v", subErr)
-						return result, subErr
-					}
-
-					// Merge results
-					result.Steps = append(result.Steps, subResult.Steps...)
-					result.Output = subResult.Output
-					result.Artifacts = subResult.Artifacts
-					result.Success = subResult.Success
-					return result, nil
-				}
-			}
 		}
 
 		// Task complete
@@ -442,9 +398,6 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 		if turn == a.maxTurns-1 {
 			result.Truncated = true
 		}
-
-		// Extract artifacts from state
-		result.Artifacts = a.extractArtifacts(task.State)
 
 		// Aggregate metrics
 		result.aggregateMetrics()
@@ -465,15 +418,6 @@ func (a *LLMAgent) Execute(ctx context.Context, task *Task) (*Result, error) {
 	return result, nil
 }
 
-func (a *LLMAgent) injectState(state TaskState) string {
-	prompt := a.prompt
-	state.Range(func(key string, val interface{}) {
-		placeholder := fmt.Sprintf("{%s}", key)
-		prompt = strings.ReplaceAll(prompt, placeholder, fmt.Sprint(val))
-	})
-	return prompt
-}
-
 func (a *LLMAgent) findTool(name string) Tool {
 	for _, t := range a.tools {
 		if t.Name() == name {
@@ -481,42 +425,6 @@ func (a *LLMAgent) findTool(name string) Tool {
 		}
 	}
 	return nil
-}
-
-func (a *LLMAgent) extractArtifacts(state TaskState) []Artifact {
-	var artifacts []Artifact
-
-	// Look for known artifact patterns in state
-	state.Range(func(key string, val interface{}) {
-		if strings.HasPrefix(key, "artifact_") ||
-			strings.HasSuffix(key, "_content") ||
-			strings.HasSuffix(key, "_output") {
-
-			artifact := Artifact{
-				Type:     inferType(key, val),
-				Content:  val,
-				Metadata: map[string]interface{}{"key": key},
-			}
-			artifacts = append(artifacts, artifact)
-		}
-	})
-
-	return artifacts
-}
-
-func inferType(key string, val interface{}) string {
-	switch val.(type) {
-	case string:
-		if strings.Contains(strings.ToLower(key), "image") {
-			return "image"
-		}
-		if strings.Contains(strings.ToLower(key), "video") {
-			return "video"
-		}
-		return "text"
-	default:
-		return "unknown"
-	}
 }
 
 func formatToolCalls(calls []ToolCall) string {
